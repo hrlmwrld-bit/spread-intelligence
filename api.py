@@ -226,13 +226,13 @@ def filter_and_sort(markets, params):
         results = [m for m in results if m["spread_pct"] <= float(params["max_spread"])]
 
     sort_key = params.get("sort", "spread_pct")
-    if sort_key not in ("spread_pct", "bid", "ask", "mid", "ticker"):
+    if sort_key not in ("spread_pct", "bid", "ask", "mid", "ticker", "days_to_close"):
         sort_key = "spread_pct"
     order = params.get("order", "desc") == "asc"
     results = sorted(results, key=lambda m: m.get(sort_key, 0), reverse=not order)
 
     try:
-        limit = min(int(params.get("limit", 50)), 3000)
+        limit = min(int((params.get("limit") or [50])[0]), 3000)
     except ValueError:
         limit = 50
     return results[:limit]
@@ -436,6 +436,20 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
                 "total_events": len(results),
                 "events": results[:500]
             })
+
+        # ── GET / or /dashboard ─────────────────────────────────────────────
+        elif path in ("", "/", "/dashboard"):
+            dashboard_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dashboard.html")
+            try:
+                with open(dashboard_path, "r") as f:
+                    body = f.read().encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except FileNotFoundError:
+                self.send_error_json("Dashboard not found", 404)
 
         # ── 404 ──────────────────────────────────────────────────────────────
         else:
