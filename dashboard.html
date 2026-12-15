@@ -270,6 +270,17 @@
     font-size: 11px;
   }
 
+  .market-title {
+    color: var(--text-muted);
+    font-weight: 400;
+    font-size: 11px;
+    margin-top: 2px;
+    max-width: 420px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .spread-bar-cell { min-width: 120px; }
 
   .spread-bar-wrap {
@@ -538,7 +549,7 @@
       <div class="filter-bar">
         <button class="filter-btn active" onclick="setCategory('all')">ALL</button>
         <div id="cat-filters"></div>
-        <input class="search-input" placeholder="search ticker..." id="search-box" oninput="filterMarkets()">
+        <input class="search-input" placeholder="search ticker or market..." id="search-box" oninput="filterMarkets()">
       </div>
       <div class="table-scroll">
         <table class="markets-table">
@@ -593,7 +604,10 @@
 </div>
 
 <script>
-const BASE = 'https://spread-intelligence.onrender.com/v1';
+// Served by api.py, so use the same server. Opened as a local file, fall back to Render.
+const BASE = location.protocol === 'file:'
+  ? 'https://spread-intelligence.onrender.com/v1'
+  : '/v1';
 let allMarkets = [];
 let currentCategory = 'all';
 let currentSort = 'spread_pct';
@@ -607,14 +621,22 @@ async function fetchJSON(endpoint) {
   return res.json();
 }
 
+// The API sends spread_pct already as a percentage (18.18 = 18.18%).
 function fmt(n) {
   if (n == null) return '—';
-  return (n * 100).toFixed(1) + '%';
+  return Number(n).toFixed(1) + '%';
 }
 
+// The API sends prices in cents (12 = 12¢); Kalshi also quotes fractions like 0.3¢.
 function fmtPrice(n) {
   if (n == null) return '—';
-  return '¢' + Math.round(n * 100);
+  const v = Number(n);
+  return (Number.isInteger(v) ? v : v.toFixed(1)) + '¢';
+}
+
+// Market titles come from Kalshi; escape them before putting them into HTML.
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 function timeAgo(iso) {
@@ -648,12 +670,9 @@ async function loadMarkets() {
     const data = await fetchJSON('/markets?limit=500&sort=spread_pct&order=desc');
     allMarkets = Array.isArray(data) ? data : (data.markets || data.data || []);
 
-    // Compute avg and widest for stats
+    // Widest for stats (the average comes from /categories, which covers every market,
+    // not just the 500 widest loaded here)
     if (allMarkets.length) {
-      const spreads = allMarkets.map(m => m.spread_pct || m.spread || 0).filter(Boolean);
-      const avg = spreads.reduce((a,b)=>a+b,0)/spreads.length;
-      document.getElementById('sv-avg').textContent = (avg*100).toFixed(1)+'%';
-
       const widest = allMarkets.reduce((a,b) => (b.spread_pct||0) > (a.spread_pct||0) ? b : a);
       document.getElementById('sv-wide').textContent = fmt(widest.spread_pct);
       document.getElementById('ss-wide').textContent = widest.ticker || '';
@@ -676,17 +695,17 @@ async function loadExtremes() {
 
     document.getElementById('widest-list').innerHTML = widest.slice(0,5).map((m,i) =>
       `<div class="extreme-item" style="animation-delay:${i*60}ms">
-        <div class="extreme-ticker warn">${m.ticker}</div>
+        <div class="extreme-ticker warn">${esc(m.ticker)}</div>
         <div class="extreme-spread wide">${fmt(m.spread_pct)}</div>
-        <div class="extreme-meta"><span>${fmtPrice(m.bid)} / ${fmtPrice(m.ask)}</span><span>${m.category||''}</span></div>
+        <div class="extreme-meta"><span>${fmtPrice(m.bid)} / ${fmtPrice(m.ask)}</span><span>${esc(m.category)}</span></div>
       </div>`
     ).join('') || '<div class="loading" style="padding:20px">No data</div>';
 
     document.getElementById('tightest-list').innerHTML = tightest.slice(0,5).map((m,i) =>
       `<div class="extreme-item" style="animation-delay:${i*60}ms">
-        <div class="extreme-ticker">${m.ticker}</div>
+        <div class="extreme-ticker">${esc(m.ticker)}</div>
         <div class="extreme-spread tight">${fmt(m.spread_pct)}</div>
-        <div class="extreme-meta"><span>${fmtPrice(m.bid)} / ${fmtPrice(m.ask)}</span><span>${m.category||''}</span></div>
+        <div class="extreme-meta"><span>${fmtPrice(m.bid)} / ${fmtPrice(m.ask)}</span><span>${esc(m.category)}</span></div>
       </div>`
     ).join('') || '<div class="loading" style="padding:20px">No data</div>';
   } catch(e) {
@@ -699,18 +718,27 @@ async function loadCategories() {
     const data = await fetchJSON('/categories');
     const cats = Array.isArray(data) ? data : (data.categories || Object.entries(data).map(([k,v])=>({category:k,...v})));
 
+    const spreadOf = c => c.mean_spread_pct ?? c.avg_spread_pct ?? 0;
+    const countOf = c => c.n_markets ?? c.market_count ?? 0;
+
+    // Overall average, weighted by how many markets each category has
+    const total = cats.reduce((s,c) => s + countOf(c), 0);
+    if (total) {
+      const avg = cats.reduce((s,c) => s + spreadOf(c) * countOf(c), 0) / total;
+      document.getElementById('sv-avg').textContent = fmt(avg);
+    }
+
     document.getElementById('cat-count-tag').textContent = cats.length + ' cats';
     document.getElementById('categories-list').innerHTML = cats
-      .sort((a,b) => (b.avg_spread_pct||b.avg_spread||0) - (a.avg_spread_pct||a.avg_spread||0))
+      .sort((a,b) => spreadOf(b) - spreadOf(a))
       .map((c,i) => {
-        const spread = c.avg_spread_pct || c.avg_spread || 0;
-        const count = c.market_count || c.count || 0;
+        const median = c.median_spread_pct != null ? ` · median ${fmt(c.median_spread_pct)}` : '';
         return `<div class="cat-row" style="animation-delay:${i*50}ms">
           <div>
-            <div class="cat-name">${c.category||c.name}</div>
-            <div class="cat-count">${count} markets</div>
+            <div class="cat-name">${esc(c.category||c.name)}</div>
+            <div class="cat-count">${countOf(c).toLocaleString()} markets${median}</div>
           </div>
-          <div class="cat-spread">${(spread*100).toFixed(1)}%</div>
+          <div class="cat-spread">${fmt(spreadOf(c))}</div>
         </div>`;
       }).join('');
   } catch(e) {
@@ -747,7 +775,8 @@ function renderMarkets() {
   const search = document.getElementById('search-box').value.toLowerCase();
   let filtered = allMarkets.filter(m => {
     const catMatch = currentCategory === 'all' || (m.category||'').toLowerCase() === currentCategory.toLowerCase();
-    const searchMatch = !search || (m.ticker||'').toLowerCase().includes(search);
+    const searchMatch = !search || (m.ticker||'').toLowerCase().includes(search)
+      || (m.event||'').toLowerCase().includes(search);
     return catMatch && searchMatch;
   });
 
@@ -764,9 +793,9 @@ function renderMarkets() {
   document.getElementById('markets-tbody').innerHTML = filtered.slice(0, 200).map((m, i) => {
     const sp = m.spread_pct || 0;
     const pct = Math.min((sp / maxSpread) * 100, 100);
-    const isHigh = sp > 0.15;
+    const isHigh = sp > 15;
     return `<tr style="animation-delay:${Math.min(i*15,400)}ms">
-      <td class="ticker">${m.ticker || '—'}</td>
+      <td class="ticker">${esc(m.ticker || '—')}<div class="market-title">${esc(m.event)}</div></td>
       <td class="spread-bar-cell">
         <div class="spread-bar-wrap">
           <div class="spread-bar"><div class="spread-bar-fill ${isHigh?'warn-fill':''}" style="width:${pct}%;${isHigh?'background:var(--warn)':''}"></div></div>
@@ -794,8 +823,8 @@ function startCountdown() {
 }
 
 async function refreshAll() {
+  // loadStatus shows how old the data snapshot is; don't overwrite it with "just now"
   await Promise.all([loadStatus(), loadMarkets(), loadExtremes(), loadCategories()]);
-  document.getElementById('last-updated').textContent = 'just now';
 }
 
 refreshAll().then(startCountdown);

@@ -208,11 +208,17 @@ def compute_history(rows, days=30):
     return dict(result)
 
 def parse_qs(path):
-    """Parse query string from path."""
-    if "?" not in path:
-        return {}
-    qs = path.split("?", 1)[1]
+    """Parse a query string ("a=1&b=2" or "/path?a=1&b=2") into {name: value}."""
+    qs = path.split("?", 1)[1] if "?" in path else path
     return dict(urllib.parse.parse_qsl(qs))
+
+def int_param(params, name, default, maximum):
+    """Read a whole-number query parameter, falling back to the default if it's invalid."""
+    try:
+        value = int(params.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(value, maximum))
 
 def filter_and_sort(markets, params):
     """Apply query param filters and sorting."""
@@ -231,11 +237,7 @@ def filter_and_sort(markets, params):
     order = params.get("order", "desc") == "asc"
     results = sorted(results, key=lambda m: m.get(sort_key, 0), reverse=not order)
 
-    try:
-        limit = min(int((params.get("limit") or [50])[0]), 3000)
-    except ValueError:
-        limit = 50
-    return results[:limit]
+    return results[:int_param(params, "limit", 50, 3000)]
 
 class APIHandler(http.server.BaseHTTPRequestHandler):
 
@@ -341,10 +343,7 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
 
         # ── GET /v1/history ──────────────────────────────────────────────────
         elif path == "/v1/history":
-            try:
-                days = int(params.get("days", 30))
-            except ValueError:
-                days = 30
+            days = int_param(params, "days", 30, 3650)
             history = compute_history(all_rows, days)
             category = params.get("category")
             if category:
@@ -356,10 +355,7 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
 
         # ── GET /v1/extremes ─────────────────────────────────────────────────
         elif path == "/v1/extremes":
-            try:
-                n = min(int(params.get("n", 10)), 100)
-            except ValueError:
-                n = 10
+            n = int_param(params, "n", 10, 100)
             category = params.get("category")
             markets = snapshot
             if category:
@@ -374,8 +370,8 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
 
         # ── GET /v1/efficiency ─────────────────────────────────────────────
         elif path == "/v1/efficiency":
-            n = int(params.get("limit", [50])[0])
-            cat = params.get("category", [None])[0]
+            n = int_param(params, "limit", 50, 3000)
+            cat = params.get("category")
             markets = [r for r in snapshot if not cat or r["category"] == cat]
 
             for m in markets:
@@ -398,8 +394,8 @@ class APIHandler(http.server.BaseHTTPRequestHandler):
         # ── GET /v1/consistency ────────────────────────────────────────────
         elif path == "/v1/consistency":
             from collections import defaultdict
-            min_legs = int(params.get("min_legs", [3])[0])
-            cat = params.get("category", [None])[0]
+            min_legs = int_param(params, "min_legs", 3, 1000)
+            cat = params.get("category")
             markets = [r for r in snapshot if not cat or r["category"] == cat]
 
             series_groups = defaultdict(list)
