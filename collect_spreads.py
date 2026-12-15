@@ -1,112 +1,129 @@
-import kalshi_python
-from kalshi_python.api import EventsApi
-from kalshi_python.configuration import Configuration
+"""Collect bid/ask spreads for open Kalshi markets into master_spreads.csv.
+
+Uses Kalshi's public (no-login) events endpoint with nested markets.
+Kalshi reports prices as dollar strings (e.g. "0.12"); they are converted
+to cents here so the CSV stays compatible with earlier rows.
+"""
 import csv
 import os
-from datetime import datetime
 import time
+from datetime import datetime
 
-# Patch kalshi_python to accept 'finalized' as a valid market status
-try:
-    import kalshi_python.models.market as _mkt
-    _orig = _mkt.Market.model_validate.__func__
-    def _patched(cls, data, *a, **kw):
-        if isinstance(data, dict) and data.get('status') == 'finalized':
-            data = dict(data)
-            data['status'] = 'determined'
-        return _orig(cls, data, *a, **kw)
-    _mkt.Market.model_validate = classmethod(_patched)
-except Exception as _e:
-    print(f"Patch warning: {_e}")
+import requests
+
+BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
+MAX_EVENTS = 5000
+PAGE_SIZE = 200
+MAX_RETRIES = 5
+
+FIELDS = [
+    "timestamp", "event", "series", "ticker", "bid", "ask", "midpoint",
+    "spread", "spread_pct", "volume", "volume_24h", "last_price",
+    "open_time", "close_time", "status",
+]
 
 
-config = Configuration(host="https://api.elections.kalshi.com/trade-api/v2")
-config.api_key_id = os.environ.get("KALSHI_API_KEY", "1d3dba8d-6a07-4936-80bb-d697524fc501")
-kalshi_private_key = os.environ.get("KALSHI_PRIVATE_KEY")
-if kalshi_private_key:
-    config.private_key_pem = kalshi_private_key.replace("\\n", "\n")
-else:
-    with open(os.path.expanduser("~/.kalshi/private_key.pem"), "r") as f:
-        config.private_key_pem = f.read()
+def num(value):
+    """Parse Kalshi's numeric strings ("0.1200", "428.36"); blanks become 0."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
-client = kalshi_python.ApiClient(config)
-events_api = EventsApi(client)
 
-results = []
-cursor = None
-total_pulled = 0
-max_retries = 5
+def cents(value):
+    return round(num(value) * 100, 2)
 
-while total_pulled < 5000:
-    retries = 0
-    response = None
-    while retries < max_retries:
+
+def fetch_page(cursor):
+    params = {"status": "open", "limit": PAGE_SIZE, "with_nested_markets": "true"}
+    if cursor:
+        params["cursor"] = cursor
+    for attempt in range(1, MAX_RETRIES + 1):
         try:
-            response = events_api.get_events(limit=200, status="open", with_nested_markets=True, cursor=cursor)
-            break
-        except Exception as e:
-            err = str(e)
-            if "429" in err or "too_many_requests" in err.lower():
-                wait = 30 * (retries + 1)
-                print(f"Rate limited, waiting {wait}s before retry {retries+1}/{max_retries}...")
-                time.sleep(wait)
-                retries += 1
-            else:
-                print(f"Error: {e}")
-                if "validation error" in err.lower() or "finalized" in err.lower():
-                    retries += 1
-                    time.sleep(5)
-                else:
-                    break
-    if response is None or not response.events:
-        break
-    for event in response.events:
-        try:
-            if event.markets:
-                for market in event.markets:
-                    try:
-                        bid = market.yes_bid or 0
-                        ask = market.yes_ask or 0
-                        if bid > 0 and ask > 0:
-                            midpoint = (bid + ask) / 2
-                            spread = ask - bid
-                            spread_pct = round((spread / midpoint) * 100, 2)
-                            results.append({
-                                "timestamp": datetime.now().isoformat(),
-                                "event": event.title,
-                                "series": event.series_ticker,
-                                "ticker": market.ticker,
-                                "bid": bid,
-                                "ask": ask,
-                                "midpoint": midpoint,
-                                "spread": spread,
-                                "spread_pct": spread_pct,
-                                "volume": market.volume or 0,
-                                "volume_24h": market.volume_24h or 0,
-                                "last_price": market.last_price or 0,
-                                "open_time": str(market.open_time) if market.open_time else "",
-                                "close_time": str(market.close_time) if market.close_time else "",
-                                "status": market.status or "",
-                            })
-                    except Exception:
-                        continue
-        except Exception:
+            resp = requests.get(f"{BASE_URL}/events", params=params, timeout=30)
+        except requests.RequestException as e:
+            print(f"Network error: {e} (attempt {attempt}/{MAX_RETRIES})")
+            time.sleep(5 * attempt)
             continue
-    cursor = response.cursor
-    total_pulled += len(response.events)
-    time.sleep(2)
-    if not cursor:
-        break
+        if resp.status_code == 429:
+            wait = 30 * attempt
+            print(f"Rate limited, waiting {wait}s (attempt {attempt}/{MAX_RETRIES})...")
+            time.sleep(wait)
+            continue
+        if resp.ok:
+            return resp.json()
+        print(f"Error {resp.status_code}: {resp.text[:200]}")
+        return None
+    return None
 
-master_file = os.environ.get("CSV_PATH", "/data/master_spreads.csv")
 
-if not results:
-    print(f"{datetime.now().isoformat()} — No results to write (rate limited or empty response)")
-else:
+def market_row(event, market, now):
+    bid = cents(market.get("yes_bid_dollars"))
+    ask = cents(market.get("yes_ask_dollars"))
+    if bid <= 0 or ask <= 0 or ask < bid:
+        return None
+    midpoint = (bid + ask) / 2
+    spread = round(ask - bid, 2)
+    # Multi-outcome events share one title; add the outcome so each row reads on its own.
+    title = event.get("title", "")
+    outcome = market.get("yes_sub_title") or ""
+    if outcome and outcome.lower() not in title.lower():
+        title = f"{title} — {outcome}"
+    return {
+        "timestamp": now,
+        "event": title,
+        "series": event.get("series_ticker", ""),
+        "ticker": market.get("ticker", ""),
+        "bid": bid,
+        "ask": ask,
+        "midpoint": midpoint,
+        "spread": spread,
+        "spread_pct": round(spread / midpoint * 100, 2),
+        "volume": num(market.get("volume_fp")),
+        "volume_24h": num(market.get("volume_24h_fp")),
+        "last_price": cents(market.get("last_price_dollars")),
+        "open_time": market.get("open_time", ""),
+        "close_time": market.get("close_time", ""),
+        "status": market.get("status", ""),
+    }
+
+
+def collect():
+    results, cursor, events_seen = [], None, 0
+    while events_seen < MAX_EVENTS:
+        data = fetch_page(cursor)
+        if not data or not data.get("events"):
+            break
+        now = datetime.now().isoformat()
+        for event in data["events"]:
+            for market in event.get("markets") or []:
+                row = market_row(event, market, now)
+                if row:
+                    results.append(row)
+        events_seen += len(data["events"])
+        cursor = data.get("cursor")
+        if not cursor:
+            break
+        time.sleep(1)
+    return results, events_seen
+
+
+def main():
+    results, events_seen = collect()
+    if not results:
+        print(f"{datetime.now().isoformat()} — No results to write ({events_seen} events scanned)")
+        return
+    master_file = os.environ.get("CSV_PATH", "/data/master_spreads.csv")
     file_exists = os.path.exists(master_file)
     with open(master_file, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=results[0].keys())
+        writer = csv.DictWriter(f, fieldnames=FIELDS)
         if not file_exists:
             writer.writeheader()
         writer.writerows(results)
-    print(f"{datetime.now().isoformat()} — Appended {len(results)} markets to master_spreads.csv")
+    print(f"{datetime.now().isoformat()} — Appended {len(results)} markets "
+          f"from {events_seen} events to {master_file}")
+
+
+if __name__ == "__main__":
+    main()
